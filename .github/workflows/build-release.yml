@@ -1,0 +1,225 @@
+# Reusable workflow: build the Docker image of a project, push it to ghcr.io,
+# then register the release in Odoo Ops (over Tailscale, Odoo Ops is not public).
+#
+# Called from a project repository of any organization (this repository is public for that:
+# GitHub refuses a private reusable workflow called from another organization). See
+# github/README.md and templates/*/release.yml of the infra repository:
+#   uses: why-not-infra/workflows/.github/workflows/build-release.yml@main
+# Nothing secret lives here: the secrets stay in the calling repository, the Odoo Ops address
+# comes from the caller (ops_url input) and Odoo Ops is only reachable over Tailscale.
+#
+# Odoo Ops authenticates the run with the OIDC token GitHub issues to it
+# (audience odoo-ops, the repository claim designates the project): the caller
+# job must grant `id-token: write`, a reusable workflow cannot get more
+# permissions than its caller. The OPS_CI_TOKEN secret is the older way and
+# still wins when the caller passes it.
+name: Build and release
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Project code in Odoo Ops (also the image name by default)
+        type: string
+        required: true
+      image:
+        description: Image repository, default ghcr.io/<owner>/<project>
+        type: string
+        default: ""
+      context:
+        type: string
+        default: "."
+      dockerfile:
+        type: string
+        default: Dockerfile
+      tests:
+        description: Result of the caller's tests (passed, failed, skipped, unknown)
+        type: string
+        default: unknown
+      odoo_test_modules:
+        description: >-
+          Odoo images only: modules to install with --test-enable inside the image just built,
+          "auto" for every addon of /mnt/extra-addons. The result is sent to Odoo Ops (a failed
+          release is never deployed automatically) and fails the workflow.
+        type: string
+        default: ""
+      test_postgres_image:
+        type: string
+        default: pgvector/pgvector:pg16
+      notify:
+        description: Register the release in Odoo Ops
+        type: boolean
+        default: true
+      ops_url:
+        description: Odoo Ops address on the tailnet, e.g. https://app-1.example.ts.net
+        type: string
+        default: ""
+    secrets:
+      OPS_CI_TOKEN:
+        description: >-
+          Optional fallback: CI token of the project (Odoo Ops > Projects > Generate CI token).
+          Without it, the run authenticates with its GitHub OIDC token.
+        required: false
+      TS_OAUTH_CLIENT_ID:
+        description: Tailscale OAuth client allowed to create tag:ci nodes
+        required: false
+      TS_OAUTH_SECRET:
+        required: false
+      BUILD_GITHUB_TOKEN:
+        description: Read access to private source repositories of the .gitaggregate (BuildKit secret github_token)
+        required: false
+    outputs:
+      image:
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        value: ${{ jobs.build.outputs.digest }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write  # OIDC token for Odoo Ops; the caller job must grant it too
+    outputs:
+      image: ${{ steps.names.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image name
+        id: names
+        env:
+          INPUT_IMAGE: ${{ inputs.image }}
+          PROJECT: ${{ inputs.project }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          image="${INPUT_IMAGE:-ghcr.io/${OWNER}/${PROJECT}}"
+          echo "image=${image,,}" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          branch="${GITHUB_REF_NAME//\//-}"
+          echo "branch=${branch,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: true
+          tags: |
+            ${{ steps.names.outputs.image }}:sha-${{ steps.names.outputs.short }}
+            ${{ steps.names.outputs.image }}:${{ steps.names.outputs.branch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ inputs.project }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.project }}
+          secrets: |
+            github_token=${{ secrets.BUILD_GITHUB_TOKEN }}
+
+      - name: Odoo tests inside the image
+        id: odoo_tests
+        if: inputs.odoo_test_modules != ''
+        continue-on-error: true
+        env:
+          REF: ${{ steps.names.outputs.image }}@${{ steps.build.outputs.digest }}
+          MODULES: ${{ inputs.odoo_test_modules }}
+          PG_IMAGE: ${{ inputs.test_postgres_image }}
+        run: |
+          docker run -d --name test-pg -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD=odoo -e POSTGRES_DB=test "$PG_IMAGE"
+          for _ in $(seq 30); do docker exec test-pg pg_isready -U odoo >/dev/null 2>&1 && break; sleep 2; done
+          if [ "$MODULES" = auto ]; then
+            MODULES="$(docker run --rm --entrypoint sh "$REF" -c \
+              'cd /mnt/extra-addons && for d in */; do [ -f "$d/__manifest__.py" ] && echo "${d%/}"; done' | paste -sd, -)"
+          fi
+          # only the tests of the project modules, not those of their Odoo dependencies
+          TAGS="$(echo "$MODULES" | sed 's#[^,][^,]*#/&#g')"
+          echo "Testing: $MODULES"
+          set -o pipefail
+          # the data dir (filestore) is shared by both runs
+          docker volume create odoo-test-data >/dev/null
+          run_odoo() {
+            docker run --rm --network host -v odoo-test-data:/var/lib/odoo \
+              -e DB_HOST=127.0.0.1 -e DB_USER=odoo -e DB_PASSWORD=odoo -e DB_NAME=test -e ADMIN_PASSWD=test \
+              -e ODOO_WORKERS=0 -e ODOO_INIT_MODULES= -e ODOO_UPDATE= \
+              "$REF" --test-enable --test-tags "$TAGS" --stop-after-init --http-port 8099 "$@"
+          }
+          # Two runs: when Odoo uninstalls a module while installing (an auto_install
+          # module removed again), it reloads the registry and forgets which modules it
+          # just installed, so the post_install tests of the first run would find none.
+          # 1. install, with the at_install tests
+          status=0
+          run_odoo -i "$MODULES" 2>&1 | tee odoo-tests.log || status=1
+          # 2. no install: the post_install tests of every loaded module, filtered by TAGS
+          run_odoo 2>&1 | tee -a odoo-tests.log || status=1
+          # a failed test is logged by its own test logger as "FAIL:" or "ERROR:"; an
+          # ERROR line from application code (a test checking an error path) is not one
+          if grep -E "odoo\.addons\.[a-z0-9_]+\.tests[^ ]*: (FAIL|ERROR):" odoo-tests.log; then status=1; fi
+          if grep -E "odoo\.tests\.result: ([1-9][0-9]* failed|[0-9]+ failed, [1-9][0-9]* error)" odoo-tests.log; then status=1; fi
+          echo "$(grep -c ' Starting ' odoo-tests.log) tests started, $(grep -oE '[0-9]+ post-tests' odoo-tests.log | tail -1)" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Join the tailnet (tag:ci reaches Odoo Ops only)
+        if: inputs.notify
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Register the release in Odoo Ops
+        if: inputs.notify
+        env:
+          OPS_URL: ${{ inputs.ops_url }}
+          OPS_CI_TOKEN: ${{ secrets.OPS_CI_TOKEN }}
+          IMAGE: ${{ steps.names.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: sha-${{ steps.names.outputs.short }}
+          TESTS: ${{ steps.odoo_tests.outcome == 'success' && 'passed' || (steps.odoo_tests.outcome == 'failure' && 'failed' || inputs.tests) }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+          AUTHOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          test -n "$OPS_URL" || { echo "ops_url input is required when notify is true"; exit 1; }
+          if [ -n "$OPS_CI_TOKEN" ]; then
+            bearer="$OPS_CI_TOKEN"
+          else
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+              echo "No OIDC token: grant 'id-token: write' to the job calling this workflow (or pass the OPS_CI_TOKEN secret)"
+              exit 1
+            fi
+            bearer="$(curl --fail --silent --show-error --retry 3 --retry-all-errors \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=odoo-ops" | jq -r '.value // empty')"
+            test -n "$bearer" || { echo "GitHub returned no OIDC token"; exit 1; }
+            echo "::add-mask::$bearer"
+          fi
+          jq -n \
+            --arg image "$IMAGE" --arg digest "$DIGEST" --arg tag "$TAG" \
+            --arg commit "$GITHUB_SHA" --arg branch "$GITHUB_REF_NAME" --arg message "$MESSAGE" \
+            --arg author "$AUTHOR" --arg tests "$TESTS" --arg run_url "$RUN_URL" \
+            '{image: $image, digest: $digest, tag: $tag, commit: $commit, branch: $branch,
+              message: $message, author: $author, tests: $tests, run_url: $run_url}' \
+          | curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors \
+              -X POST "$OPS_URL/ops/api/v1/releases" \
+              -H "Authorization: Bearer $bearer" -H "Content-Type: application/json" \
+              --data-binary @-
+          echo
+          echo "Release $IMAGE@$DIGEST registered in Odoo Ops" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail when the Odoo tests failed
+        if: steps.odoo_tests.outcome == 'failure'
+        run: |
+          echo "Odoo tests failed: the release is registered as failed and will not be deployed automatically."
+          exit 1
